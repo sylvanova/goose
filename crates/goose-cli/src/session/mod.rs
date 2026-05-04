@@ -945,13 +945,22 @@ impl CliSession {
 
     async fn handle_compact(&mut self) -> Result<()> {
         let prompt = "Are you sure you want to compact this conversation? This will condense the message history.";
-        let should_summarize = match cliclack::confirm(prompt).initial_value(true).interact() {
-            Ok(choice) => choice,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    false
-                } else {
-                    return Err(e.into());
+        let should_summarize = if output::accessible_output_enabled() {
+            output::prompt_accessible_confirm(
+                prompt,
+                true,
+                "compact this conversation",
+                "cancel compaction",
+            )?
+        } else {
+            match cliclack::confirm(prompt).initial_value(true).interact() {
+                Ok(choice) => choice,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        false
+                    } else {
+                        return Err(e.into());
+                    }
                 }
             }
         };
@@ -1018,18 +1027,27 @@ impl CliSession {
         match planner_response_type {
             PlannerResponseType::Plan => {
                 println!();
-                let should_act = match cliclack::confirm(
-                    "Do you want to clear message history & act on this plan?",
-                )
-                .initial_value(true)
-                .interact()
-                {
-                    Ok(choice) => choice,
-                    Err(e) => {
-                        if e.kind() == std::io::ErrorKind::Interrupted {
-                            false // If interrupted, set should_act to false
-                        } else {
-                            return Err(e.into());
+                let should_act = if output::accessible_output_enabled() {
+                    output::prompt_accessible_confirm(
+                        "Do you want to clear message history and act on this plan?",
+                        true,
+                        "clear message history and execute the plan",
+                        "keep the plan in this conversation",
+                    )?
+                } else {
+                    match cliclack::confirm(
+                        "Do you want to clear message history & act on this plan?",
+                    )
+                    .initial_value(true)
+                    .interact()
+                    {
+                        Ok(choice) => choice,
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::Interrupted {
+                                false // If interrupted, set should_act to false
+                            } else {
+                                return Err(e.into());
+                            }
                         }
                     }
                 };
@@ -1119,6 +1137,7 @@ impl CliSession {
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut thinking_header_shown = false;
+        let mut model_prefix_shown = false;
 
         use futures::StreamExt;
         loop {
@@ -1228,7 +1247,7 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
-                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, self.debug);
+                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut model_prefix_shown, self.debug);
                                     maybe_open_credits_top_up_url(
                                         &message,
                                         interactive,
@@ -1655,10 +1674,20 @@ fn maybe_open_credits_top_up_url(
         return;
     }
 
-    let should_open = cliclack::confirm("Open the top-up URL in your browser?")
-        .initial_value(false)
-        .interact()
-        .unwrap_or(false);
+    let should_open = if output::accessible_output_enabled() {
+        output::prompt_accessible_confirm(
+            "Open the top-up URL in your browser?",
+            false,
+            "open the URL",
+            "leave the URL in the terminal",
+        )
+        .unwrap_or(false)
+    } else {
+        cliclack::confirm("Open the top-up URL in your browser?")
+            .initial_value(false)
+            .interact()
+            .unwrap_or(false)
+    };
 
     if should_open && webbrowser::open(&url).is_err() {
         output::render_text(
@@ -1685,6 +1714,36 @@ fn prompt_tool_confirmation(security_prompt: &Option<String>) -> Result<Permissi
     } else {
         "Goose would like to call the above tool, do you allow?".to_string()
     };
+
+    if output::accessible_output_enabled() {
+        let choices = if security_prompt.is_none() {
+            vec![
+                (Permission::AllowOnce, "Allow", "allow this tool call once"),
+                (
+                    Permission::AlwaysAllow,
+                    "Always Allow",
+                    "always allow this tool call",
+                ),
+                (Permission::DenyOnce, "Deny", "deny this tool call"),
+                (
+                    Permission::Cancel,
+                    "Cancel",
+                    "cancel the AI response and tool call",
+                ),
+            ]
+        } else {
+            vec![
+                (Permission::AllowOnce, "Allow", "allow this tool call once"),
+                (Permission::DenyOnce, "Deny", "deny this tool call"),
+                (
+                    Permission::Cancel,
+                    "Cancel",
+                    "cancel the AI response and tool call",
+                ),
+            ]
+        };
+        return Ok(output::prompt_accessible_choice(&prompt, &choices, 0)?);
+    }
 
     let permission_result = if security_prompt.is_none() {
         cliclack::select(prompt)

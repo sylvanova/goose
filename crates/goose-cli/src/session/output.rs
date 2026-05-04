@@ -17,9 +17,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Error, IsTerminal, Write};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::streaming_buffer::MarkdownBuffer;
+
+static MARKDOWN_LINK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"!?\[([^\]]+)\]\(([^)]+)\)").expect("valid markdown link regex")
+});
 
 pub const DEFAULT_MIN_PRIORITY: f32 = 0.0;
 pub const DEFAULT_CLI_LIGHT_THEME: &str = "GitHub";
@@ -113,6 +118,75 @@ pub fn toggle_full_tool_output() -> bool {
 
 pub fn get_show_full_tool_output() -> bool {
     SHOW_FULL_TOOL_OUTPUT.with(|s| *s.borrow())
+}
+
+pub fn accessible_output_enabled() -> bool {
+    fn enabled_value(value: &str) -> bool {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }
+
+    std::env::var("GOOSE_ACCESSIBLE_OUTPUT")
+        .map(|value| enabled_value(&value))
+        .unwrap_or_else(|_| {
+            Config::global()
+                .get_param::<bool>("GOOSE_ACCESSIBLE_OUTPUT")
+                .unwrap_or(false)
+        })
+}
+
+pub fn prompt_accessible_confirm(
+    prompt: &str,
+    default: bool,
+    yes_description: &str,
+    no_description: &str,
+) -> std::io::Result<bool> {
+    prompt_accessible_choice(
+        prompt,
+        &[
+            (true, "Yes", yes_description),
+            (false, "No", no_description),
+        ],
+        if default { 0 } else { 1 },
+    )
+}
+
+pub fn prompt_accessible_choice<T: Clone>(
+    prompt: &str,
+    choices: &[(T, &str, &str)],
+    default_index: usize,
+) -> std::io::Result<T> {
+    println!("{}", prompt);
+    for (idx, (_, label, description)) in choices.iter().enumerate() {
+        println!("{}. {} - {}", idx + 1, label, description);
+    }
+
+    let default_number = default_index + 1;
+    loop {
+        print!(
+            "Default: {}. Type a number from 1 to {}, then press Enter: ",
+            default_number,
+            choices.len()
+        );
+        std::io::stdout().flush()?;
+
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(choices[default_index].0.clone());
+        }
+
+        if let Ok(selected) = trimmed.parse::<usize>() {
+            if (1..=choices.len()).contains(&selected) {
+                return Ok(choices[selected - 1].0.clone());
+            }
+        }
+
+        println!("Invalid choice. Type a number from 1 to {}.", choices.len());
+    }
 }
 
 // Simple wrapper around spinner to manage its state
@@ -220,6 +294,7 @@ pub fn set_thinking_message(s: &String) {
 
 pub fn render_message(message: &Message, debug: bool) {
     let theme = get_theme();
+    let mut model_prefix_shown = false;
 
     for content in &message.content {
         match content {
@@ -234,7 +309,9 @@ pub fn render_message(message: &Message, debug: bool) {
                     println!("action_required(elicitation_response): {}", id)
                 }
             },
-            MessageContent::Text(text) => print_markdown(&text.text, theme),
+            MessageContent::Text(text) => {
+                print_message_text(message, &text.text, theme, &mut model_prefix_shown)
+            }
             MessageContent::ToolRequest(req) => render_tool_request(req, theme, debug),
             MessageContent::ToolResponse(resp) => render_tool_response(resp, debug),
             MessageContent::Image(image) => {
@@ -275,6 +352,7 @@ pub fn render_message_streaming(
     message: &Message,
     buffer: &mut MarkdownBuffer,
     thinking_header_shown: &mut bool,
+    model_prefix_shown: &mut bool,
     debug: bool,
 ) {
     let theme = get_theme();
@@ -289,7 +367,10 @@ pub fn render_message_streaming(
 
         match content {
             MessageContent::Text(text) => {
-                if let Some(safe_content) = buffer.push(&text.text) {
+                if accessible_output_enabled() {
+                    print_model_prefix_if_needed(message, model_prefix_shown);
+                    print_accessible_text(&text.text);
+                } else if let Some(safe_content) = buffer.push(&text.text) {
                     print_markdown(&safe_content, theme);
                 }
             }
@@ -959,6 +1040,11 @@ pub fn env_no_color() -> bool {
 }
 
 fn print_markdown(content: &str, theme: Theme) {
+    if accessible_output_enabled() {
+        print_accessible_text(content);
+        return;
+    }
+
     if std::io::stdout().is_terminal() {
         if let Some((before, table, after)) = extract_markdown_table(content) {
             if !before.is_empty() {
@@ -986,6 +1072,122 @@ fn print_markdown_raw(content: &str, theme: Theme) {
         .wrapping_mode(WrappingMode::NoWrapping(true))
         .print()
         .unwrap();
+}
+
+fn print_message_text(
+    message: &Message,
+    content: &str,
+    theme: Theme,
+    model_prefix_shown: &mut bool,
+) {
+    if accessible_output_enabled() {
+        print_model_prefix_if_needed(message, model_prefix_shown);
+        print_accessible_text(content);
+    } else {
+        print_markdown(content, theme);
+    }
+}
+
+fn print_model_prefix_if_needed(message: &Message, model_prefix_shown: &mut bool) {
+    if !accessible_output_enabled()
+        || *model_prefix_shown
+        || message.role != rmcp::model::Role::Assistant
+    {
+        return;
+    }
+
+    print!("Goose: ");
+    *model_prefix_shown = true;
+}
+
+fn print_accessible_text(content: &str) {
+    let plain = strip_markdown_for_accessibility(content);
+    let width = Term::stdout()
+        .size_checked()
+        .map(|(_h, w)| w as usize)
+        .unwrap_or(0);
+
+    if width == 0 {
+        print!("{}", plain);
+        return;
+    }
+
+    print!("{}", wrap_plain_text_words(&plain, width));
+}
+
+fn strip_markdown_for_accessibility(content: &str) -> String {
+    let linked = MARKDOWN_LINK_RE.replace_all(content, "$1 ($2)");
+    let mut output = String::with_capacity(linked.len());
+
+    for line in linked.lines() {
+        let trimmed = line.trim_start();
+        let stripped = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+            .or_else(|| trimmed.strip_prefix("- "))
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("> "))
+            .unwrap_or(trimmed);
+
+        let mut line_text = stripped
+            .replace("```", "")
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "")
+            .replace('*', "")
+            .replace('_', "");
+        if line_text.trim() == "---" {
+            line_text.clear();
+        }
+        output.push_str(&line_text);
+        output.push('\n');
+    }
+
+    if !content.ends_with('\n') {
+        output.pop();
+    }
+    output
+}
+
+fn wrap_plain_text_words(content: &str, width: usize) -> String {
+    if width < 20 {
+        return content.to_string();
+    }
+
+    let mut output = String::new();
+    for line in content.split_inclusive('\n') {
+        let has_newline = line.ends_with('\n');
+        let line = line.trim_end_matches('\n');
+        let mut current = String::new();
+
+        for word in line.split_whitespace() {
+            let current_width = measure_text_width(&current);
+            let word_width = measure_text_width(word);
+            let next_width = if current.is_empty() {
+                word_width
+            } else {
+                current_width + 1 + word_width
+            };
+
+            if !current.is_empty() && next_width > width {
+                output.push_str(&current);
+                output.push('\n');
+                current.clear();
+            }
+
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+
+        output.push_str(&current);
+        if has_newline {
+            output.push('\n');
+        }
+    }
+    output
 }
 
 fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
@@ -1567,6 +1769,36 @@ mod tests {
         let after_second_toggle = toggle_full_tool_output();
         assert_eq!(after_second_toggle, initial);
         assert_eq!(get_show_full_tool_output(), initial);
+    }
+
+    #[test]
+    fn test_accessible_markdown_stripping_keeps_readable_text() {
+        let input = "## Heading\n- Use **bold** and `code`\nSee [docs](https://example.com).";
+
+        assert_eq!(
+            strip_markdown_for_accessibility(input),
+            "Heading\nUse bold and code\nSee docs (https://example.com)."
+        );
+    }
+
+    #[test]
+    fn test_accessible_word_wrapping_preserves_words() {
+        let input = "alpha beta gamma delta epsilon";
+
+        assert_eq!(
+            wrap_plain_text_words(input, 20),
+            "alpha beta gamma\ndelta epsilon"
+        );
+    }
+
+    #[test]
+    fn test_accessible_word_wrapping_does_not_split_long_word() {
+        let input = "short extraordinarilylongword";
+
+        assert_eq!(
+            wrap_plain_text_words(input, 20),
+            "short\nextraordinarilylongword"
+        );
     }
 
     #[test]
