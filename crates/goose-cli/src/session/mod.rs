@@ -197,6 +197,16 @@ pub enum PlannerResponseType {
     ClarifyingQuestions,
 }
 
+fn tool_using_plan_request(message_text: &str) -> String {
+    format!(
+        "You are in Goose plan mode.\n\n\
+         Inspect the project with real tools as needed, but do not make code changes, write files, edit files, install packages, or run destructive commands during planning.\n\
+         Use read-only tools such as tree, analyze, load, and web/search tools when useful.\n\
+         When you have enough context, produce only a concrete implementation plan for the executor. Do not start implementing it.\n\n\
+         User request:\n{message_text}"
+    )
+}
+
 /// Decide if the planner's response is a plan or a clarifying question
 ///
 /// This function is called after the planner has generated a response
@@ -715,7 +725,7 @@ impl CliSession {
             }
             RunMode::Plan => {
                 let mut plan_messages = self.messages.clone();
-                plan_messages.push(Message::user().with_text(content));
+                plan_messages.push(Message::user().with_text(tool_using_plan_request(&content)));
                 let reasoner = get_reasoner().await?;
                 self.plan_with_reasoner_model(plan_messages, reasoner)
                     .await?;
@@ -810,7 +820,8 @@ impl CliSession {
         }
 
         let mut plan_messages = self.messages.clone();
-        plan_messages.push(Message::user().with_text(&options.message_text));
+        plan_messages
+            .push(Message::user().with_text(tool_using_plan_request(&options.message_text)));
 
         let reasoner = get_reasoner().await?;
         self.plan_with_reasoner_model(plan_messages, reasoner).await
@@ -960,22 +971,43 @@ impl CliSession {
     async fn plan_with_reasoner_model(
         &mut self,
         plan_messages: Conversation,
-        reasoner: Arc<dyn Provider>,
+        _reasoner: Arc<dyn Provider>,
     ) -> Result<(), anyhow::Error> {
-        let plan_prompt = self.agent.get_plan_prompt(&self.session_id).await?;
-        output::show_thinking();
-        let model_config = reasoner.get_model_config();
-        let (plan_response, _usage) = reasoner
-            .complete(
-                &model_config,
-                &self.session_id,
-                &plan_prompt,
-                plan_messages.messages(),
-                &[],
-            )
-            .await?;
-        output::render_message(&plan_response, self.debug);
-        output::hide_thinking();
+        let config = Config::global();
+        let curr_goose_mode = config.get_goose_mode().unwrap_or_default();
+
+        // Plan mode needs real tool calls for repo inspection. The original
+        // implementation called the planner provider with an empty tool list,
+        // so tool-looking output was only text. Route through the normal agent
+        // loop, but keep the model in a planning-only prompt and use
+        // smart_approve so annotated read-only tools can run without turning
+        // planning into an implementation phase.
+        if curr_goose_mode != GooseMode::SmartApprove {
+            self.agent
+                .update_goose_mode(GooseMode::SmartApprove, &self.session_id)
+                .await?;
+            config.set_goose_mode(GooseMode::SmartApprove)?;
+        }
+
+        self.messages = plan_messages;
+        let plan_result = self
+            .process_agent_response(true, CancellationToken::default())
+            .await;
+
+        if curr_goose_mode != GooseMode::SmartApprove {
+            self.agent
+                .update_goose_mode(curr_goose_mode, &self.session_id)
+                .await?;
+            config.set_goose_mode(curr_goose_mode)?;
+        }
+
+        plan_result?;
+
+        let plan_response = self
+            .messages
+            .last()
+            .cloned()
+            .unwrap_or_else(|| Message::assistant().with_text(""));
         let planner_response_type = classify_planner_response(
             &self.session_id,
             plan_response.as_concat_text(),
@@ -1026,16 +1058,12 @@ impl CliSession {
                     if curr_goose_mode != GooseMode::Auto {
                         config.set_goose_mode(curr_goose_mode)?;
                     }
-                } else {
-                    // add the plan response (assistant message) & carry the conversation forward
-                    // in the next round, the user might wanna slightly modify the plan
-                    self.push_message(plan_response);
                 }
             }
             PlannerResponseType::ClarifyingQuestions => {
-                // add the plan response (assistant message) & carry the conversation forward
-                // in the next round, the user will answer the clarifying questions
-                self.push_message(plan_response);
+                // The normal agent loop already added the response to the
+                // conversation, so the next user reply naturally continues
+                // from the clarifying questions.
             }
         }
 
